@@ -2941,6 +2941,8 @@
             }
             currentUid = credential.user.uid;
             adminAuthenticated = true;
+            await seedInitialCloudData();
+            attachPublicListeners();
             attachAdminApptsListener();
             $("login-pass").value = "";
             closeModal("login-modal");
