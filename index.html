@@ -916,8 +916,8 @@
       </div>
       <form id="admin-login-form" class="space-y-3.5">
         <div>
-          <label class="block text-xs font-semibold text-slate-700 mb-1">Tài khoản</label>
-          <input type="text" id="login-user" required autocomplete="username" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-700" />
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Email quản trị</label>
+          <input type="email" id="login-user" required autocomplete="username" value="huynhvanthinh69@gmail.com" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-700" />
         </div>
         <div>
           <label class="block text-xs font-semibold text-slate-700 mb-1">Mật khẩu</label>
@@ -1352,9 +1352,8 @@
       }
 
       // ==================== 2. HẰNG SỐ & DỮ LIỆU MẶC ĐỊNH ====================
-      const ADMIN_USER = "chubby";
-      const ADMIN_PASS = "123456thinh";
-      const SESSION_KEY = "pkv_admin_auth_v4";
+      const ADMIN_EMAIL = "huynhvanthinh69@gmail.com";
+      let adminAuthenticated = false;
       const LS_SITE_KEY = "pkv_site_content_v4";
       const LS_IMAGES_KEY = "pkv_site_images_v4";
       const LS_APPTS_KEY = "pkv_appointments_v4";
@@ -1513,7 +1512,7 @@
         return out;
       }
 
-      const isAdmin = () => sessionStorage.getItem(SESSION_KEY) === "true";
+      const isAdmin = () => adminAuthenticated;
 
       function toast(msg) {
         const t = $("toast");
@@ -1877,16 +1876,23 @@
           if (typeof __initial_auth_token !== "undefined" && __initial_auth_token && firebaseConfigSource.includes("Canvas")) {
             await authMod.signInWithCustomToken(auth, __initial_auth_token);
           } else {
-            await authMod.signInAnonymously(auth);
+            await auth.authStateReady();
+            if (!auth.currentUser) await authMod.signInAnonymously(auth);
           }
 
           if (auth.currentUser) {
             currentUid = auth.currentUser.uid;
+            adminAuthenticated = false;
+            if (auth.currentUser.email && auth.currentUser.email.toLowerCase() === ADMIN_EMAIL) {
+              const adminSnap = await fsMod.getDoc(fsMod.doc(db, "admins", auth.currentUser.uid));
+              adminAuthenticated = adminSnap.exists() && adminSnap.data()?.role === "admin";
+            }
             cloudConnected = true;
             firebaseLastError = "";
             await seedInitialCloudData();
             attachPublicListeners();
             if (isAdmin()) attachAdminApptsListener();
+            syncAdminVisibility();
             setSaveStatus("saved_cloud", SITE_STATE.updatedAt);
           } else {
             cloudConnected = false;
@@ -2910,19 +2916,43 @@
           p.type = p.type === "password" ? "text" : "password";
           e.target.textContent = p.type === "password" ? "Hiện" : "Ẩn";
         };
-        if ($("admin-login-form")) $("admin-login-form").onsubmit = (e) => {
+        if ($("admin-login-form")) $("admin-login-form").onsubmit = async (e) => {
           e.preventDefault();
-          const u = $("login-user")?.value.trim() || "";
-          const p = $("login-pass")?.value || "";
-          if (u === ADMIN_USER && p === ADMIN_PASS) {
-            sessionStorage.setItem(SESSION_KEY, "true");
-            $("login-error")?.classList.add("hidden");
+          const email = ($("login-user")?.value || "").trim().toLowerCase();
+          const password = $("login-pass")?.value || "";
+          const errorBox = $("login-error");
+          if (errorBox) { errorBox.textContent = ""; errorBox.classList.add("hidden"); }
+          if (email !== ADMIN_EMAIL) {
+            if (errorBox) { errorBox.textContent = "Email này không được cấp quyền quản trị."; errorBox.classList.remove("hidden"); }
+            return;
+          }
+          if (!auth || !authOps || !fsOps) {
+            if (errorBox) { errorBox.textContent = "Firebase chưa kết nối. Vui lòng thử lại sau."; errorBox.classList.remove("hidden"); }
+            return;
+          }
+          try {
+            const credential = await authOps.signInWithEmailAndPassword(auth, email, password);
+            const adminSnap = await fsOps.getDoc(fsOps.doc(db, "admins", credential.user.uid));
+            if (!adminSnap.exists() || adminSnap.data()?.role !== "admin") {
+              await authOps.signOut(auth);
+              await authOps.signInAnonymously(auth);
+              adminAuthenticated = false;
+              throw new Error("Tài khoản đã xác thực nhưng chưa được cấp quyền quản trị. Hãy hoàn tất bước cấp quyền admin trong Firestore.");
+            }
+            currentUid = credential.user.uid;
+            adminAuthenticated = true;
+            attachAdminApptsListener();
+            $("login-pass").value = "";
             closeModal("login-modal");
             syncAdminVisibility();
+            switchAdminTab("contact");
+            openModal("admin-panel-modal");
             toast("Đăng nhập Quản trị thành công!");
-          } else if ($("login-error")) {
-            $("login-error").textContent = "Sai tài khoản hoặc mật khẩu.";
-            $("login-error").classList.remove("hidden");
+          } catch (err) {
+            if (errorBox) {
+              errorBox.textContent = err?.message || "Không thể đăng nhập. Kiểm tra email và mật khẩu.";
+              errorBox.classList.remove("hidden");
+            }
           }
         };
 
@@ -2939,8 +2969,16 @@
           toast("Đã hủy thay đổi chưa lưu.");
         };
         if ($("btn-bar-open-panel")) $("btn-bar-open-panel").onclick = () => { switchAdminTab("appointments"); openModal("admin-panel-modal"); };
-        if ($("btn-bar-logout")) $("btn-bar-logout").onclick = () => {
-          sessionStorage.removeItem(SESSION_KEY);
+        if ($("btn-bar-logout")) $("btn-bar-logout").onclick = async () => {
+          adminAuthenticated = false;
+          if (unsubAppts) { unsubAppts(); unsubAppts = null; }
+          try {
+            if (auth && authOps) {
+              await authOps.signOut(auth);
+              await authOps.signInAnonymously(auth);
+              currentUid = auth.currentUser?.uid || null;
+            }
+          } catch (err) { console.warn("Lỗi đăng xuất Firebase:", err); }
           syncAdminVisibility();
           closeModal("admin-panel-modal");
           toast("Đã đăng xuất!");
